@@ -98,7 +98,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var activityContextRef: Context = application
     private var startedCoreOnce = false
 
-    val webViewManager = WebViewManager(
+    val webViewManager: WebViewManager = WebViewManager(
         context = application,
         onTabUpdated = { tabId, url, title, loading, progress, canGoBack, canGoForward ->
             _tabs.update { list ->
