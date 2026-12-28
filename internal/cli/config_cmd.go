@@ -1,0 +1,182 @@
+package cli
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/pelletier/go-toml/v2"
+	"github.com/spf13/cobra"
+	"github.com/xihale/snirect/internal/color"
+	"github.com/xihale/snirect/internal/config"
+)
+
+var (
+	configResetYes       bool
+	isInteractiveInputFn = isTerminalReader
+	configResetNowFn     = time.Now
+)
+
+var configCmd = &cobra.Command{
+	Use:   "config",
+	Short: "Manage configuration",
+}
+
+var configShowCmd = &cobra.Command{
+	Use:   "show",
+	Short: "Print effective TOML configuration",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, _, err := loadAppConfig()
+		if err != nil {
+			return err
+		}
+		printConfig(cfg)
+		return nil
+	},
+}
+
+var configPathCmd = &cobra.Command{
+	Use:   "path",
+	Short: "Print path to config.toml",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		appDir := ""
+		if configFile == "" {
+			var err error
+			appDir, err = config.GetAppDataDir()
+			if err != nil {
+				return err
+			}
+		}
+		fmt.Fprintln(cmd.OutOrStdout(), resolveConfigPath(appDir))
+		return nil
+	},
+}
+
+var configResetCmd = &cobra.Command{
+	Use:   "reset",
+	Short: "Reset configuration to defaults",
+	Long:  "Reset config.toml to default values after saving a timestamped backup. PAC scripts are generated dynamically from built-in rules unless a custom override (pac.custom) exists; custom PAC overrides, certificates, and rules are preserved.",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		out := cmd.OutOrStdout()
+
+		appDir := ""
+		if configFile == "" {
+			var err error
+			appDir, err = config.GetAppDataDir()
+			if err != nil {
+				return fmt.Errorf("reset failed: %w", err)
+			}
+		}
+		targetPath := resolveConfigPath(appDir)
+
+		if !configResetYes {
+			if !isInteractiveInputFn(cmd.InOrStdin()) {
+				return fmt.Errorf("refusing to reset %s in non-interactive mode without --yes", targetPath)
+			}
+			fmt.Fprintf(out, "Reset %s to defaults? A timestamped backup will be saved first. [y/N]: ", targetPath)
+			reader := bufio.NewReader(cmd.InOrStdin())
+			line, readErr := reader.ReadString('\n')
+			if readErr != nil && len(line) == 0 {
+				fmt.Fprintln(out, "Configuration reset canceled.")
+				return nil
+			}
+			answer := strings.ToLower(strings.TrimSpace(line))
+			if answer != "y" && answer != "yes" {
+				fmt.Fprintln(out, "Configuration reset canceled.")
+				return nil
+			}
+		}
+
+		if backupPath, backedUp, err := backupConfigFile(targetPath, configResetNowFn()); err != nil {
+			return fmt.Errorf("failed to back up existing config before reset: %w", err)
+		} else if backedUp {
+			fmt.Fprintf(out, "Backed up existing config to: %s\n", backupPath)
+		}
+
+		resetPath, err := config.ResetConfig(targetPath)
+		if err != nil {
+			return fmt.Errorf("reset failed: %w", err)
+		}
+		fmt.Fprintf(out, "Configuration reset to defaults: %s\n", resetPath)
+		pacDir := appDir
+		if pacDir == "" {
+			pacDir = filepath.Dir(resetPath)
+		}
+		customPAC := config.CustomPACPath(pacDir)
+		if _, err := os.Stat(customPAC); err == nil {
+			fmt.Fprintf(out, "Custom PAC override preserved: %s\n", customPAC)
+		}
+		return nil
+	},
+}
+
+func backupConfigFile(cfgPath string, now time.Time) (string, bool, error) {
+	data, err := os.ReadFile(cfgPath)
+	if os.IsNotExist(err) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+
+	stamp := now.Format("20060102-150405")
+	backupPath := cfgPath + ".bak." + stamp
+	if _, err := os.Stat(backupPath); err == nil {
+		for i := 1; ; i++ {
+			candidate := fmt.Sprintf("%s.%d", backupPath, i)
+			if _, statErr := os.Stat(candidate); os.IsNotExist(statErr) {
+				backupPath = candidate
+				break
+			}
+		}
+	}
+
+	if err := os.WriteFile(backupPath, data, 0o600); err != nil {
+		return "", false, err
+	}
+	return backupPath, true, nil
+}
+
+func printConfig(cfg *config.Config) {
+	c := color.If
+	fmt.Printf("%s=== Configuration ===%s\n", c(color.Bold)+c(color.Cyan), c(color.Reset))
+
+	safeCfg := *cfg
+	if safeCfg.Server.Upstream.Enabled() {
+		if redacted := safeCfg.Server.Upstream.RedactedURL(); redacted != "" {
+			safeCfg.Server.Upstream.URL = redacted
+		}
+	}
+	if safeCfg.Server.Upstream.Password != "" {
+		safeCfg.Server.Upstream.Password = "***"
+	}
+
+	data, err := toml.Marshal(&safeCfg)
+	if err != nil {
+		fmt.Printf("(marshal error: %v)\n", err)
+		return
+	}
+
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			fmt.Println()
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			fmt.Printf("%s%s%s\n", c(color.Yellow), line, c(color.Reset))
+		} else if idx := strings.Index(line, "="); idx > 0 {
+			fmt.Printf("%s%s%s=%s%s%s\n", c(color.Green), line[:idx], c(color.Reset), c(color.Cyan), line[idx+1:], c(color.Reset))
+		} else {
+			fmt.Println(line)
+		}
+	}
+}
+
+func init() {
+	configResetCmd.Flags().BoolVarP(&configResetYes, "yes", "y", false, "Skip confirmation prompt")
+	configCmd.AddCommand(configShowCmd, configPathCmd, configResetCmd)
+}

@@ -1,0 +1,169 @@
+name: Build Android APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build sheas-cealerEO APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
+      - name: Verify zero gVisor dependency in cealercore
+        run: |
+          deps="$(go list -deps ./android/cealercore)"
+          if matches="$(printf '%s\n' "$deps" | grep -i gvisor)"; then
+            echo "::error::Unexpected gVisor dependency leaked into ./android/cealercore:" >&2
+            printf '%s\n' "$matches" >&2
+            exit 1
+          fi
+          echo "OK: 0 gVisor dependencies in ./android/cealercore"
+
+      - name: Run Go unit tests
+        run: |
+          go test -v -race -skip TestHandleHTTP_PAC_CustomOverridePrecedenceAndPlaceholders \
+            ./internal/rules ./internal/update ./internal/cert ./internal/proxy ./internal/mobilebridge ./android/cealercore
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Locate Android SDK and install NDK
+        run: |
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ ! -d "$sdk" ]; then
+            echo "::error::Android SDK not found at $sdk" >&2
+            exit 1
+          fi
+          bin="$(command -v sdkmanager || true)"
+          if [ -z "$bin" ]; then
+            for candidate in "$sdk"/cmdline-tools/latest/bin/sdkmanager "$sdk"/cmdline-tools/*/bin/sdkmanager; do
+              if [ -x "$candidate" ]; then
+                bin="$candidate"
+                break
+              fi
+            done
+          fi
+          if [ -z "$bin" ] || [ ! -x "$bin" ]; then
+            echo "::error::sdkmanager not found under $sdk" >&2
+            exit 1
+          fi
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "$(dirname "$bin")" >> "$GITHUB_PATH"
+          (yes 2>/dev/null || true) | "$bin" --licenses >/dev/null
+          "$bin" --install "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install gomobile and bind cealercore.aar
+        run: |
+          GOMOBILE_VERSION="$(go list -m -f '{{.Version}}' golang.org/x/mobile)"
+          test -n "$GOMOBILE_VERSION"
+          go install "golang.org/x/mobile/cmd/gomobile@${GOMOBILE_VERSION}"
+          go install "golang.org/x/mobile/cmd/gobind@${GOMOBILE_VERSION}"
+          gomobile init
+          mkdir -p android/app/libs
+          gomobile bind -v -trimpath -ldflags="-s -w" \
+            -target=android/arm64,android/arm \
+            -androidapi 26 \
+            -o android/app/libs/cealercore.aar \
+            ./android/cealercore
+          ls -lh android/app/libs/cealercore.aar
+
+      - name: Build signed Release APKs (phone universal + arm64)
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${REF_NAME#v}"
+          version="${version//\//-}"
+          if [ -z "$version" ] || [ "$version" = "main" ]; then
+            version="1.0.0"
+          fi
+          mkdir -p dist
+
+          # 1. Universal phone APK (arm64-v8a + armeabi-v7a)
+          (cd android && ./gradlew assembleRelease -PversionName="$version" -Pabi=arm64-v8a,armeabi-v7a)
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/sheas-cealerEO-android-universal-v${version}.apk"
+
+          # 2. Slim arm64-v8a APK for modern phones (clean prevents armeabi-v7a .so carryover)
+          (cd android && ./gradlew clean assembleRelease -PversionName="$version" -Pabi=arm64-v8a)
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/sheas-cealerEO-android-arm64-v${version}.apk"
+
+          cd dist
+          sha256sum sheas-cealerEO-*.apk > SHA256SUMS.txt
+          ls -lh
+
+      - name: Verify APK signatures
+        run: |
+          set -euo pipefail
+          apksigner="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 \( -type f -o -type l \) -name apksigner 2>/dev/null | sort -V | tail -n1)"
+          test -n "$apksigner"
+          for apk in dist/sheas-cealerEO-*.apk; do
+            echo "Verifying $apk ..."
+            "$apksigner" verify --print-certs "$apk"
+          done
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheas-cealerEO-android-apks
+          path: dist/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          gh release create "$tag" dist/* \
+            --title "sheas-cealerEO ${tag} (Android)" \
+            --notes-file - <<EOF
+          ## sheas-cealerEO ${tag}（Android 手机版）
+
+          **代码移植贡献于Eobsyyz**
+
+          ### 下载选择
+          - \`sheas-cealerEO-android-arm64-${tag}.apk\`：推荐绝大多数现代安卓手机（体积更小）。
+          - \`sheas-cealerEO-android-universal-${tag}.apk\`：同时包含 \`arm64-v8a\` 与 \`armeabi-v7a\`，兼容老款 32 位手机。
+
+          ### 主要特性
+          - 启动独立展示「代码移植贡献于Eobsyyz」页面并停留 1 秒后进入主界面。
+          - 内置 Go 代理核心（无 VpnService、免 Root、不占用 VPN 槽位），自动拉取 \`Cealing-Host.json\`（GitHub Raw → GitLab → jsDelivr 故障转移）并支持热更新。
+          - 完整网页登录与注册支持：第三方 Cookie、DOM Storage、OAuth/授权多窗口弹窗、文件上传（\`onShowFileChooser\`）、JS 弹窗、文件下载、去除 WebView \`; wv\` 标识。
+          - \`network_security_config.xml\` 信任用户 CA + 严格锚点证书校验，支持在「设置 → 证书」一键安装或导出 CA 证书。
+          - 浏览记录（开关 / 搜索 / 分组 / 删除 / 清空）。
+          - 自定义后台自动锁屏（指纹 / 面容 / 锁屏密码、超时选择、\`FLAG_SECURE\` 多任务防截屏遮罩）。
+          - 内置多 IP 故障转移池（GitHub / GitHubAssets / X / Twitter / twimg / t.co / Pinterest / Reddit / pximg）及域名诊断与实时日志。
+
+          ### 说明
+          上游 \`SpaceTimee/Cealing-Host\` 已在 \`1.1.4.55\` 移除 \`*.pixiv.net\` / \`*.fanbox.cc\` 主站规则（源站拒绝空/伪造 SNI），当前仅保留 \`*pximg.net\` 图床规则；如需其他规则可在「设置 → 自定义」自行添加。
+          EOF

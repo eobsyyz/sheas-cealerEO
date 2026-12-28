@@ -1,0 +1,479 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	_ "net/http/pprof"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/xihale/snirect/internal/cert"
+	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/dns"
+	"github.com/xihale/snirect/internal/logger"
+	"github.com/xihale/snirect/internal/proxy"
+	"github.com/xihale/snirect/internal/rules"
+	"github.com/xihale/snirect/internal/sysproxy"
+
+	"github.com/spf13/cobra"
+)
+
+// ProxyEnv holds a bootstrapped proxy ready to run, shared by the bare
+// `snirect` entrypoint via RunProxy. The owner calls Cleanup when done.
+type ProxyEnv struct {
+	Cfg        *config.Config
+	AppDir     string
+	ConfigPath string
+	certMgr    *cert.CertificateManager
+	// resolver is the shared resolver behind both the proxy and the upstream
+	// client; closed in Cleanup.
+	resolver *dns.Resolver
+	Server   proxyServer
+	// pacSet / globalProxySet record whether this process programmed the system
+	// PAC or global HTTP/HTTPS proxy. Only the main goroutine touches them (set
+	// before serving, read in Cleanup after serving ends), so they need no lock.
+	pacSet         bool
+	globalProxySet bool
+}
+
+// Cleanup clears whichever system proxy (PAC or global) this process set, then
+// closes the resolver and certificate manager.
+func (env *ProxyEnv) Cleanup() {
+	if env.pacSet {
+		if err := clearSystemPAC(); err != nil {
+			logger.Control().Warn("failed to clear system PAC proxy", "error", err)
+		}
+	}
+	if env.globalProxySet {
+		if err := clearSystemGlobal(); err != nil {
+			logger.Control().Warn("failed to clear system global proxy", "error", err)
+		}
+	}
+	if env.resolver != nil {
+		env.resolver.Close()
+	}
+	if env.certMgr != nil {
+		env.certMgr.Close()
+	}
+	_ = logger.Flush()
+}
+
+func (env *ProxyEnv) enableSystemProxy(cmd *cobra.Command, port int) {
+	mode := config.ProxyModePAC
+	if env.Cfg != nil {
+		mode = env.Cfg.Server.EffectiveProxyMode()
+	}
+
+	switch mode {
+	case config.ProxyModeNone:
+		return
+	case config.ProxyModeGlobal:
+		if err := setSystemGlobal("127.0.0.1", port); err != nil {
+			logger.Control().Warn("failed to set system global proxy", "error", err)
+			fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: failed to enable system proxy: %v\n", err)
+			return
+		}
+		env.globalProxySet = true
+	default:
+		if err := setSystemPAC(pacURL("127.0.0.1", port)); err != nil {
+			logger.Control().Warn("failed to set system proxy", "error", err)
+			fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: failed to enable system proxy: %v\n", err)
+			return
+		}
+		env.pacSet = true
+	}
+}
+
+// proxyServer is the subset of *proxy.ProxyServer the lifecycle uses. Extracted
+// as an interface so tests can substitute a fake.
+type proxyServer interface {
+	Listen() error
+	Serve() error
+	Shutdown(ctx context.Context) error
+	OnSleep()
+	OnWake()
+	OnNetworkChange()
+	OnReload()
+	SwapRules(*rules.Rules)
+}
+
+func (env *ProxyEnv) watchedRulePaths(cfg *config.Config) []string {
+	if cfg == nil {
+		cfg = env.Cfg
+	}
+	opts := resolveRulesOptions(cfg, env.AppDir)
+	paths := make([]string, 0, 3)
+	if env.ConfigPath != "" {
+		paths = append(paths, env.ConfigPath)
+	}
+	if opts.UpstreamCachePath != "" {
+		paths = append(paths, opts.UpstreamCachePath)
+	}
+	if opts.CustomFilePath != "" {
+		paths = append(paths, opts.CustomFilePath)
+	}
+	return paths
+}
+
+// ReloadRules re-reads config.toml (when present) and layered rules, then
+// atomically swaps them into the running proxy and resolver. On any parse or
+// validation error, the previous active ruleset is preserved and the error is
+// logged and returned.
+func (env *ProxyEnv) ReloadRules() ([]string, error) {
+	cfg := env.Cfg
+	if env.ConfigPath != "" {
+		loadedCfg, err := config.LoadConfig(env.ConfigPath)
+		if err != nil {
+			logger.Control().Warn("failed to reload config; keeping previous active ruleset", "path", env.ConfigPath, "error", err)
+			return nil, err
+		}
+		cfg = loadedCfg
+	}
+
+	newRules, err := loadActiveRules(cfg, env.AppDir)
+	if err != nil {
+		logger.Control().Warn("failed to reload rules; keeping previous active ruleset", "error", err)
+		return nil, err
+	}
+
+	env.Server.SwapRules(newRules)
+	snap := newRules.Snapshot()
+	logger.Control().Info("reloaded active rules",
+		"hosts", len(snap.Hosts),
+		"alter_hostname", len(snap.AlterHostname),
+		"exclude", len(snap.Exclude),
+	)
+	return env.watchedRulePaths(cfg), nil
+}
+
+// RunOptions configures RunProxy. Today the only option is OnReady; the type
+// is kept so callers can grow it without touching RunProxy's signature.
+type RunOptions struct {
+	OnReady func(port int)
+}
+
+// BootstrapProxy performs the shared startup preparation: load config, build
+// the resolver + CA + proxy server. It does NOT start serving. On error any
+// partial state is cleaned up.
+func BootstrapProxy(cmd *cobra.Command) (*ProxyEnv, error) {
+	cfg, appDir, err := loadAppConfig()
+	if err != nil {
+		return nil, err
+	}
+	if portFlag > 0 {
+		cfg.Server.Port = portFlag
+	}
+
+	cd := certDir(appDir)
+	if err := os.MkdirAll(cd, 0o700); err != nil {
+		return nil, fmt.Errorf("failed to create cert dir: %w", err)
+	}
+
+	setupLogging(cfg, cmd)
+	startPprof()
+
+	if cfg.Rules.AutoUpdate {
+		cachePath := resolveRulePath(appDir, cfg.Rules.CacheFile, defaultUpstreamCacheFile)
+		seedRules, _ := loadActiveRules(cfg, appDir)
+		syncCtx, syncCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		res, syncErr := newRuleSyncClientFn(seedRules).SyncToFile(syncCtx, cfg.Rules.UpstreamURLs, cachePath, false)
+		syncCancel()
+		if syncErr != nil {
+			logger.Control().Warn("startup upstream rule sync failed; continuing with local rules", "error", syncErr)
+		} else if res.Changed {
+			logger.Control().Info("startup upstream rules updated", "source", res.SourceURL, "hosts", res.HostsCount)
+		}
+	}
+
+	r, err := loadActiveRules(cfg, appDir)
+	if err != nil {
+		logger.Control().Warn("failed to load layered rules; using built-in defaults", "error", err)
+	}
+
+	cm, err := cert.NewCertificateManager(certPath(appDir), filepath.Join(cd, "root.key"))
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize CA: %w", err)
+	}
+
+	installCA(cfg, appDir)
+
+	resolver := dns.NewResolver(cfg, r)
+	srv := proxy.NewProxyServer(cfg, r, cm, resolver)
+
+	return &ProxyEnv{
+		Cfg:        cfg,
+		AppDir:     appDir,
+		ConfigPath: resolveConfigPath(appDir),
+		certMgr:    cm,
+		resolver:   resolver,
+		Server:     srv,
+	}, nil
+}
+
+// RunProxy is the entrypoint for the bare `snirect` command. It bootstraps
+// the proxy and blocks until a signal or proxy failure.
+func RunProxy(cmd *cobra.Command, opts RunOptions) error {
+	env, err := BootstrapProxy(cmd)
+	if err != nil {
+		return err
+	}
+	defer env.Cleanup()
+
+	// Bind the listener synchronously: the real port is known here (no race even
+	// when Config.Server.Port == 0), so PAC/banner can use it immediately.
+	if err := env.Server.Listen(); err != nil {
+		return err
+	}
+	port := env.Cfg.Server.Port
+
+	if shouldSetProxy(cmd, env.Cfg) {
+		env.enableSystemProxy(cmd, port)
+	}
+	if opts.OnReady != nil {
+		opts.OnReady(port)
+	}
+
+	// Serve in the background; report its outcome on proxyErr.
+	proxyErr := make(chan error, 1)
+	go func() { proxyErr <- env.Server.Serve() }()
+
+	// Block until a termination signal or proxy failure, while handling
+	// SIGHUP reloads and OS sleep/wake/network notifications without restarting
+	// the listener or polling on a periodic timer.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sig)
+
+	reloadSig := make(chan os.Signal, 1)
+	signal.Notify(reloadSig, syscall.SIGHUP)
+	defer signal.Stop(reloadSig)
+
+	watchCtx, watchCancel := context.WithCancel(context.Background())
+	events, closeWatcher := startLifecycleWatcherSafe(watchCtx)
+
+	watcher, watchErr := newRuleFileWatcher(env.watchedRulePaths(env.Cfg), defaultRuleWatchDebounce)
+	if watchErr != nil {
+		logger.Control().Warn("failed to start rule file watcher; automatic hot-reload disabled", "error", watchErr)
+	} else {
+		defer func() { _ = watcher.Close() }()
+	}
+
+	onReload := func() {
+		if updatedPaths, err := env.ReloadRules(); err == nil && watcher != nil {
+			watcher.UpdatePaths(updatedPaths)
+		}
+	}
+
+	runErr := runProxyLoop(env.Server, proxyErr, sig, reloadSig, watcher.Events(), onReload, events, defaultNetworkDebounce)
+
+	watchCancel()
+	closeWatcher()
+
+	// Centralized teardown. Shutdown is a safe no-op on an already-stopped server.
+	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer scancel()
+	_ = env.Server.Shutdown(sctx)
+	return runErr
+}
+
+func runProxyLoop(
+	srv proxyServer,
+	proxyErr <-chan error,
+	stopSig <-chan os.Signal,
+	reloadSig <-chan os.Signal,
+	fileReload <-chan struct{},
+	onReload func(),
+	events <-chan LifecycleEvent,
+	networkDebounce time.Duration,
+) error {
+	var netDebounceTimer *time.Timer
+	var netDebounceC <-chan time.Time
+	stopNetDebounce := func() {
+		if netDebounceTimer != nil {
+			netDebounceTimer.Stop()
+			netDebounceTimer = nil
+			netDebounceC = nil
+		}
+	}
+	defer stopNetDebounce()
+
+	for {
+		select {
+		case err := <-proxyErr:
+			return fmt.Errorf("proxy failed: %w", err)
+		case <-stopSig:
+			logger.Control().Info("shutting down")
+			return nil
+		case <-reloadSig:
+			logger.Control().Info("received SIGHUP, reloading rules and resetting DNS pools")
+			if onReload != nil {
+				onReload()
+			}
+			srv.OnReload()
+		case _, ok := <-fileReload:
+			if !ok {
+				fileReload = nil
+				continue
+			}
+			logger.Control().Info("detected rule or config file change, reloading rules")
+			if onReload != nil {
+				onReload()
+			}
+		case ev, ok := <-events:
+			if !ok {
+				events = nil
+				continue
+			}
+			switch ev {
+			case EventSleep:
+				logger.Control().Info("system preparing for sleep, quiescing DNS pools and in-flight dials")
+				srv.OnSleep()
+			case EventWake:
+				logger.Control().Info("system resumed from sleep, resetting DNS pools and in-flight dials")
+				srv.OnWake()
+			case EventNetworkChange:
+				if networkDebounce <= 0 {
+					logger.Control().Info("detected OS network change, resetting DNS pools and in-flight dials")
+					srv.OnNetworkChange()
+					continue
+				}
+				if netDebounceTimer == nil {
+					netDebounceTimer = time.NewTimer(networkDebounce)
+					netDebounceC = netDebounceTimer.C
+				} else {
+					netDebounceTimer.Reset(networkDebounce)
+				}
+			}
+		case <-netDebounceC:
+			netDebounceTimer = nil
+			netDebounceC = nil
+			logger.Control().Info("detected OS network change, resetting DNS pools and in-flight dials")
+			srv.OnNetworkChange()
+		}
+	}
+}
+
+func setupLogging(cfg *config.Config, cmd *cobra.Command) {
+	level := cfg.Log.Level
+	if verboseFlag {
+		level = "debug"
+	} else if logLevel != "" {
+		level = logLevel
+	}
+	logger.SetLevel(level)
+
+	if cfg.Log.File != "" {
+		logPath := cfg.Log.File
+		if !filepath.IsAbs(logPath) {
+			appDir, _ := config.GetAppDataDir()
+			logPath = filepath.Join(appDir, logPath)
+		}
+		if err := logger.SetOutput(logPath); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to set log file: %v\n", err)
+		} else {
+			logger.Control().Info("log file configured", "path", logPath)
+		}
+	}
+}
+
+// startPprof enables the pprof endpoint when SNIRECT_PPROF is set to a
+// non-empty value; SNIRECT_PPROF_ADDR overrides the listen address
+// (default 127.0.0.1:6060). Debug knobs stay out of the CLI surface.
+func startPprof() {
+	if os.Getenv("SNIRECT_PPROF") == "" {
+		return
+	}
+	addr := os.Getenv("SNIRECT_PPROF_ADDR")
+	if addr == "" {
+		addr = "127.0.0.1:6060"
+	}
+	go func() {
+		logger.Control().Info("pprof listening", "addr", addr)
+		if err := http.ListenAndServe(addr, nil); err != nil {
+			logger.Control().Error("pprof failed", "error", err)
+		}
+	}()
+}
+
+func installCA(cfg *config.Config, appDir string) {
+	p := certPath(appDir)
+	if cfg.CAInstall == "never" {
+		logger.Control().Info("CA auto-install disabled")
+		return
+	}
+
+	// systemd units have no TTY. sudo then fails with "需要密码" (and run0
+	// would stall on polkit). Skip privileged OS trust install; `snirect cert install`
+	// is the interactive path. User-owned browser NSS stores can still be updated below.
+	if skipPrivilegedCAInstall() {
+		installed, err := checkSystemCertFn(p)
+		if err != nil || !installed {
+			logger.Control().Warn("CA not in system trust store; skipping install under systemd (cannot prompt for sudo). Run once: snirect cert install")
+		}
+	} else if cfg.CAInstall == "always" {
+		installed, err := forceInstallCertFn(p)
+		if err != nil {
+			logger.Control().Warn("CA install failed", "error", err)
+		} else if installed {
+			logger.Control().Info("CA reinstalled")
+		}
+	} else {
+		installed, err := installSystemCertFn(p)
+		if err != nil {
+			logger.Control().Warn("CA install failed", "error", err)
+		} else if installed {
+			logger.Control().Info("CA installed")
+		}
+	}
+
+	installBrowserNSSCerts(p)
+}
+
+func installBrowserNSSCerts(p string) {
+	if _, err := os.Stat(p); err != nil {
+		return
+	}
+
+	if hasChromeNSSDBFn() {
+		if hasToolFn("certutil") || hasNSSCertutilFn() {
+			if err := installChromeCertFn(p); err != nil {
+				logger.Control().Warn("Chrome NSS CA install failed", "error", err, "hint", "snirect cert install")
+			} else {
+				logger.Control().Info("CA installed to Chrome NSS")
+			}
+		} else {
+			logger.Control().Warn("Chrome NSS store detected but certutil is unavailable; skipping Chrome NSS CA install",
+				"error", sysproxy.CertutilNotFoundError(), "hint", "snirect cert install")
+		}
+	}
+
+	if hasFirefoxProfilesFn() {
+		if cliGOOS() == "windows" || hasToolFn("certutil") || hasNSSCertutilFn() {
+			if err := installFirefoxCertFn(p); err != nil {
+				logger.Control().Warn("Firefox NSS CA install failed", "error", err, "hint", "snirect cert install --firefox")
+			} else {
+				logger.Control().Info("CA installed to Firefox profiles")
+			}
+		} else {
+			logger.Control().Warn("Firefox profiles detected but certutil is unavailable; skipping Firefox CA install",
+				"error", sysproxy.CertutilNotFoundError(), "hint", "snirect cert install --firefox")
+		}
+	}
+}
+
+// skipPrivilegedCAInstall is true for a systemd unit that is not root.
+// INVOCATION_ID is set by systemd for every unit, including --user services.
+func skipPrivilegedCAInstall() bool {
+	return os.Getenv("INVOCATION_ID") != "" && os.Geteuid() != 0
+}
+
+func shouldSetProxy(cmd *cobra.Command, cfg *config.Config) bool {
+	if cmd.Flags().Changed("set-proxy") {
+		return setProxy
+	}
+	return cfg.SetProxy
+}

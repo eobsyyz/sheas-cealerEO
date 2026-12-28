@@ -1,0 +1,15 @@
+# Build outputs & caches
+dist/
+android/app/build/
+android/app/libs/*.aar
+android/build/
+android/.gradle/
+android/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+android/keystore.properties
+.DS_Store
+.idea/
+*.iml

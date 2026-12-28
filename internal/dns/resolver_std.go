@@ -1,0 +1,941 @@
+package dns
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/miekg/dns"
+	"github.com/xihale/snirect/internal/config"
+	"github.com/xihale/snirect/internal/keepalive"
+	"github.com/xihale/snirect/internal/logger"
+	"github.com/xihale/snirect/internal/rules"
+	"golang.org/x/sync/singleflight"
+)
+
+const defaultHedgeDelay = 200 * time.Millisecond
+
+type stdBackend struct {
+	upstreams  []stdUpstream
+	bootstrap  *bootstrapResolver
+	timeout    time.Duration
+	hedgeDelay time.Duration // Optional override for testing; defaults to defaultHedgeDelay
+	primary    atomic.Uint32 // Preferred primary upstream index
+}
+
+func (b *stdBackend) effectiveHedgeDelay() time.Duration {
+	if b.hedgeDelay > 0 {
+		return b.hedgeDelay
+	}
+	return defaultHedgeDelay
+}
+
+type stdUpstream interface {
+	Exchange(m *dns.Msg) (*dns.Msg, error)
+	Address() string
+}
+
+type stdContextUpstream interface {
+	ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg, error)
+}
+
+func exchangeUpstream(ctx context.Context, u stdUpstream, m *dns.Msg) (*dns.Msg, error) {
+	if cu, ok := u.(stdContextUpstream); ok {
+		return cu.ExchangeContext(ctx, m)
+	}
+	return u.Exchange(m)
+}
+
+func (b *stdBackend) exchangeHedged(ctx context.Context, m *dns.Msg) (*dns.Msg, string, error) {
+	n := len(b.upstreams)
+	if n == 0 {
+		return nil, "", fmt.Errorf("all upstreams failed")
+	}
+	if n == 1 {
+		reply, err := exchangeUpstream(ctx, b.upstreams[0], m)
+		if err != nil {
+			return nil, "", err
+		}
+		return reply, b.upstreams[0].Address(), nil
+	}
+
+	primaryIdx := int(b.primary.Load()) % n
+
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type hedgeResult struct {
+		idx   int
+		reply *dns.Msg
+		addr  string
+		err   error
+	}
+
+	resCh := make(chan hedgeResult, n)
+	launched := 0
+	hedged := false
+
+	launch := func(idx int) {
+		u := b.upstreams[idx]
+		launched++
+		go func() {
+			reply, err := exchangeUpstream(raceCtx, u, m)
+			resCh <- hedgeResult{idx: idx, reply: reply, addr: u.Address(), err: err}
+		}()
+	}
+
+	launchSecondaries := func() {
+		if hedged {
+			return
+		}
+		hedged = true
+		for i := 0; i < n; i++ {
+			if i == primaryIdx {
+				continue
+			}
+			launch(i)
+		}
+	}
+
+	launch(primaryIdx)
+
+	timer := time.NewTimer(b.effectiveHedgeDelay())
+	defer timer.Stop()
+	timerCh := timer.C
+
+	var lastErr error
+	received := 0
+	for received < launched || !hedged {
+		select {
+		case res := <-resCh:
+			received++
+			if res.err == nil && res.reply != nil {
+				if res.idx != primaryIdx {
+					b.primary.Store(uint32(res.idx))
+				}
+				return res.reply, res.addr, nil
+			}
+			if res.err != nil {
+				lastErr = res.err
+			}
+			if !hedged {
+				timer.Stop()
+				timerCh = nil
+				if ctx.Err() != nil {
+					if lastErr != nil {
+						return nil, "", lastErr
+					}
+					return nil, "", ctx.Err()
+				}
+				launchSecondaries()
+			}
+		case <-timerCh:
+			timerCh = nil
+			launchSecondaries()
+		case <-ctx.Done():
+			if lastErr != nil {
+				return nil, "", lastErr
+			}
+			return nil, "", ctx.Err()
+		}
+	}
+
+	if lastErr != nil {
+		return nil, "", lastErr
+	}
+	return nil, "", fmt.Errorf("all upstreams failed")
+}
+
+func (b *stdBackend) Exchange(m *dns.Msg) (*dns.Msg, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
+	defer cancel()
+	return b.ExchangeContext(ctx, m)
+}
+
+func (b *stdBackend) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg, string, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && b.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, b.timeout)
+		defer cancel()
+	}
+	reply, addr, err := b.exchangeHedged(ctx, m)
+	if err != nil {
+		return nil, "", err
+	}
+	return reply, addr, nil
+}
+
+func (b *stdBackend) Close() error {
+	for _, u := range b.upstreams {
+		if c, ok := u.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}
+	if b.bootstrap != nil {
+		_ = b.bootstrap.Close()
+	}
+	return nil
+}
+
+func (b *stdBackend) CloseIdleConnections() {
+	if b == nil {
+		return
+	}
+	for _, u := range b.upstreams {
+		if c, ok := u.(idleConnCloser); ok {
+			c.CloseIdleConnections()
+		}
+	}
+	if b.bootstrap != nil {
+		b.bootstrap.CloseIdleConnections()
+	}
+}
+
+func (b *stdBackend) FlushCache() {
+	if b == nil {
+		return
+	}
+	if b.bootstrap != nil {
+		b.bootstrap.FlushCache()
+	}
+}
+
+// nameResolver maps a hostname to an IP literal using bootstrap DNS.
+// It is nil when no usable bootstrap servers are configured.
+type nameResolver func(host string) (string, error)
+
+func newBackend(cfg *config.Config, rules *rules.Rules, dialer *net.Dialer) dnsBackend {
+	timeout := time.Duration(cfg.Timeout.DNS) * time.Second
+	if timeout == 0 {
+		timeout = 5 * time.Second
+	}
+
+	resolve, bootstrap := newBootstrapResolver(cfg.DNS.BootstrapDNS, timeout, dialer)
+
+	var upstreams []stdUpstream
+	for _, ns := range cfg.DNS.Nameserver {
+		u, err := parseUpstream(ns, timeout, dialer, resolve)
+		if err != nil {
+			logger.DNS().Warn("dns upstream parse failed", "upstream", ns, "error", err)
+			continue
+		}
+		upstreams = append(upstreams, u)
+	}
+
+	if len(upstreams) == 0 {
+		if bootstrap != nil {
+			_ = bootstrap.Close()
+		}
+		return nil
+	}
+
+	return &stdBackend{
+		upstreams: upstreams,
+		bootstrap: bootstrap,
+		timeout:   timeout,
+	}
+}
+
+type bootstrapCacheEntry struct {
+	ip      string
+	expires time.Time
+}
+
+type bootstrapResolver struct {
+	backend    *stdBackend
+	mu         sync.Mutex
+	cache      map[string]bootstrapCacheEntry
+	cacheEpoch atomic.Uint64
+	sf         singleflight.Group
+	sfMu       sync.Mutex
+	activeSF   map[string]int
+}
+
+func (b *bootstrapResolver) trackSF(key string) {
+	b.sfMu.Lock()
+	if b.activeSF == nil {
+		b.activeSF = make(map[string]int)
+	}
+	b.activeSF[key]++
+	b.sfMu.Unlock()
+}
+
+func (b *bootstrapResolver) untrackSF(key string) {
+	b.sfMu.Lock()
+	if n := b.activeSF[key]; n <= 1 {
+		delete(b.activeSF, key)
+	} else {
+		b.activeSF[key] = n - 1
+	}
+	b.sfMu.Unlock()
+}
+
+func (b *bootstrapResolver) Resolve(host string) (string, error) {
+	if ip := net.ParseIP(host); ip != nil {
+		return host, nil
+	}
+	now := time.Now()
+	b.mu.Lock()
+	if e, ok := b.cache[host]; ok && now.Before(e.expires) {
+		ip := e.ip
+		b.mu.Unlock()
+		return ip, nil
+	}
+	b.mu.Unlock()
+
+	v, err, _ := b.sf.Do(host, func() (any, error) {
+		b.trackSF(host)
+		defer b.untrackSF(host)
+
+		epoch := b.cacheEpoch.Load()
+		now := time.Now()
+		b.mu.Lock()
+		if e, ok := b.cache[host]; ok && now.Before(e.expires) {
+			ip := e.ip
+			b.mu.Unlock()
+			return ip, nil
+		}
+		b.mu.Unlock()
+
+		m := new(dns.Msg)
+		m.SetQuestion(dns.Fqdn(host), dns.TypeA)
+		reply, addr, err := b.backend.Exchange(m)
+		if err != nil {
+			return nil, fmt.Errorf("bootstrap resolve %s: %w", host, err)
+		}
+		var ip string
+		ttl := uint32(300)
+		for _, ans := range reply.Answer {
+			if a, ok := ans.(*dns.A); ok {
+				ip = a.A.String()
+				ttl = a.Hdr.Ttl
+				break
+			}
+		}
+		if ip == "" {
+			return nil, fmt.Errorf("bootstrap resolve %s: no A record from %s", host, addr)
+		}
+		if ttl == 0 {
+			ttl = 60
+		}
+		b.mu.Lock()
+		if b.cacheEpoch.Load() == epoch {
+			if b.cache == nil {
+				b.cache = make(map[string]bootstrapCacheEntry)
+			}
+			b.cache[host] = bootstrapCacheEntry{
+				ip:      ip,
+				expires: time.Now().Add(time.Duration(ttl) * time.Second),
+			}
+		}
+		b.mu.Unlock()
+		logger.DNS().Debug("dns bootstrap resolved", "host", host, "ip", ip, "via", addr)
+		return ip, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return v.(string), nil
+}
+
+func (b *bootstrapResolver) FlushCache() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.cacheEpoch.Add(1)
+	clear(b.cache)
+	b.mu.Unlock()
+
+	b.sfMu.Lock()
+	keys := make([]string, 0, len(b.activeSF))
+	for k := range b.activeSF {
+		keys = append(keys, k)
+	}
+	b.sfMu.Unlock()
+
+	for _, k := range keys {
+		b.sf.Forget(k)
+	}
+}
+
+func (b *bootstrapResolver) CloseIdleConnections() {
+	if b == nil || b.backend == nil {
+		return
+	}
+	b.backend.CloseIdleConnections()
+}
+
+func (b *bootstrapResolver) Close() error {
+	if b == nil || b.backend == nil {
+		return nil
+	}
+	return b.backend.Close()
+}
+
+// newBootstrapResolver builds a hostname→IP helper from IP-literal bootstrap
+// servers. Hostname-based bootstrap entries are skipped: they would need a
+// resolver of their own (the chicken-and-egg the setting exists to break).
+// The returned *bootstrapResolver is nil when no usable bootstrap servers are
+// configured.
+func newBootstrapResolver(servers []string, timeout time.Duration, dialer *net.Dialer) (nameResolver, *bootstrapResolver) {
+	var upstreams []stdUpstream
+	for _, ns := range servers {
+		if IsHostnameEndpoint(ns) {
+			logger.DNS().Warn("dns bootstrap skipped (needs an IP literal)", "upstream", ns)
+			continue
+		}
+		u, err := parseUpstream(ns, timeout, dialer, nil)
+		if err != nil {
+			logger.DNS().Warn("dns bootstrap parse failed", "upstream", ns, "error", err)
+			continue
+		}
+		upstreams = append(upstreams, u)
+	}
+	if len(upstreams) == 0 {
+		return nil, nil
+	}
+
+	br := &bootstrapResolver{
+		backend: &stdBackend{upstreams: upstreams, timeout: timeout},
+		cache:   make(map[string]bootstrapCacheEntry),
+	}
+	return br.Resolve, br
+}
+
+func parseUpstream(addr string, timeout time.Duration, dialer *net.Dialer, resolve nameResolver) (stdUpstream, error) {
+	if strings.HasPrefix(addr, "https://") {
+		// Build the Transport eagerly with the protect dialer wired in. We can't
+		// rely on dohUpstream.Exchange's lazy install, because an http.Client
+		// constructed with a non-zero Timeout (or any Transport) makes
+		// client.Transport != nil and the lazy path never fires — leaving DoH
+		// on the default dialer, which on Android gets captured by the VPN's
+		// own TUN and deadlocks DNS resolution.
+		//
+		// DialContext also resolves hostname DoH via bootstrap so the system
+		// resolver (127.0.0.1:53 on Android VPN) is never consulted. TLS SNI
+		// still uses the original URL host.
+		transport := newDoHTransport(func(ctx context.Context, network, address string) (net.Conn, error) {
+			return dialResolved(ctx, network, address, dialer, resolve, timeout)
+		}, timeout)
+		return &dohUpstream{addr: addr, client: &http.Client{Timeout: timeout, Transport: transport}, dialer: dialer}, nil
+	}
+	if strings.HasPrefix(addr, "tls://") {
+		return &dnsUpstream{
+			addr:    ensureHostPort(strings.TrimPrefix(addr, "tls://"), "853"),
+			network: "tcp-tls",
+			timeout: timeout,
+			dialer:  dialer,
+			resolve: resolve,
+		}, nil
+	}
+	if strings.HasPrefix(addr, "tcp://") {
+		return &dnsUpstream{
+			addr:    ensureHostPort(strings.TrimPrefix(addr, "tcp://"), "53"),
+			network: "tcp",
+			timeout: timeout,
+			dialer:  dialer,
+			resolve: resolve,
+		}, nil
+	}
+	// Default to UDP
+	hostPort := ensureHostPort(strings.TrimPrefix(addr, "udp://"), "53")
+	return &dnsUpstream{addr: hostPort, network: "udp", timeout: timeout, dialer: dialer, resolve: resolve}, nil
+}
+
+// ensureHostPort appends defaultPort when addr has no port. Bracketed IPv6
+// without a port ("[2001:db8::1]") is handled by SplitHostPort failing.
+func ensureHostPort(addr, defaultPort string) string {
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return addr
+	}
+	if ip := net.ParseIP(strings.Trim(addr, "[]")); ip != nil && ip.To4() == nil {
+		return net.JoinHostPort(ip.String(), defaultPort)
+	}
+	return addr + ":" + defaultPort
+}
+
+// IsHostnameEndpoint reports whether an http(s)/tls/tcp/udp or bare DNS
+// endpoint's host is a name rather than an IP literal. Used to identify
+// hostname upstreams and reject hostname bootstrap servers (they cannot
+// resolve themselves).
+func IsHostnameEndpoint(ns string) bool {
+	lower := strings.ToLower(ns)
+	rest := ns
+	switch {
+	case strings.HasPrefix(lower, "https://"):
+		rest = ns[len("https://"):]
+	case strings.HasPrefix(lower, "http://"):
+		rest = ns[len("http://"):]
+	case strings.HasPrefix(lower, "tls://"):
+		rest = ns[len("tls://"):]
+	case strings.HasPrefix(lower, "tcp://"):
+		rest = ns[len("tcp://"):]
+	case strings.HasPrefix(lower, "udp://"):
+		rest = ns[len("udp://"):]
+	}
+	if i := strings.IndexAny(rest, "/"); i >= 0 {
+		rest = rest[:i]
+	}
+	if host, _, err := net.SplitHostPort(rest); err == nil {
+		rest = host
+	} else {
+		rest = strings.Trim(rest, "[]")
+	}
+	return net.ParseIP(strings.TrimSpace(rest)) == nil
+}
+
+func dialResolved(ctx context.Context, network, address string, dialer *net.Dialer, resolve nameResolver, timeout time.Duration) (net.Conn, error) {
+	if resolve != nil {
+		host, port, err := net.SplitHostPort(address)
+		if err == nil && net.ParseIP(host) == nil {
+			ip, rerr := resolve(host)
+			if rerr != nil {
+				return nil, rerr
+			}
+			address = net.JoinHostPort(ip, port)
+		}
+	}
+	d := dialer
+	if d == nil {
+		d = keepalive.NewNoKeepAliveDialer(timeout)
+	}
+	return d.DialContext(ctx, network, address)
+}
+
+const (
+	maxDNSConnPoolSize    = 8
+	defaultDNSConnIdleTTL = 15 * time.Second
+)
+
+type pooledDNSConn struct {
+	conn     *dns.Conn
+	addr     string
+	lastUsed time.Time
+}
+
+type dnsUpstream struct {
+	addr        string
+	network     string
+	timeout     time.Duration
+	dialer      *net.Dialer // Optional custom dialer (e.g., for VPN socket protection)
+	resolve     nameResolver
+	tlsName     string        // SNI when addr has been rewritten to an IP
+	tlsConfig   *tls.Config   // Optional base TLS config (used by tests for custom RootCAs)
+	poolIdleTTL time.Duration // Optional override for testing; defaults to defaultDNSConnIdleTTL
+
+	tlsInitOnce sync.Once
+	baseTLS     *tls.Config
+
+	poolMu       sync.Mutex
+	closed       bool
+	pool         []pooledDNSConn
+	idleTimer    *time.Timer
+	idleTimerGen uint64
+}
+
+func (u *dnsUpstream) Address() string { return u.addr }
+
+func (u *dnsUpstream) idleTTL() time.Duration {
+	if u.poolIdleTTL > 0 {
+		return u.poolIdleTTL
+	}
+	return defaultDNSConnIdleTTL
+}
+
+func (u *dnsUpstream) ensureTLSConfig(serverName string) *tls.Config {
+	u.tlsInitOnce.Do(func() {
+		sessCache := tls.NewLRUClientSessionCache(64)
+		if u.tlsConfig != nil {
+			cfg := u.tlsConfig.Clone()
+			if cfg.ServerName == "" && serverName != "" {
+				cfg.ServerName = serverName
+			}
+			if cfg.ClientSessionCache == nil {
+				cfg.ClientSessionCache = sessCache
+			}
+			u.baseTLS = cfg
+			return
+		}
+		u.baseTLS = &tls.Config{
+			InsecureSkipVerify: false,
+			ServerName:         serverName,
+			ClientSessionCache: sessCache,
+		}
+	})
+	return u.baseTLS
+}
+
+func (u *dnsUpstream) getPooledConn(addr string) (*dns.Conn, bool) {
+	now := time.Now()
+	ttl := u.idleTTL()
+	var stale []*dns.Conn
+	var found *dns.Conn
+
+	u.poolMu.Lock()
+	for len(u.pool) > 0 {
+		idx := len(u.pool) - 1
+		pc := u.pool[idx]
+		u.pool[idx] = pooledDNSConn{}
+		u.pool = u.pool[:idx]
+
+		if pc.addr == addr && now.Sub(pc.lastUsed) <= ttl {
+			found = pc.conn
+			break
+		}
+		stale = append(stale, pc.conn)
+	}
+	if len(u.pool) == 0 && u.idleTimer != nil {
+		u.idleTimer.Stop()
+		u.idleTimer = nil
+		u.idleTimerGen++
+	}
+	u.poolMu.Unlock()
+
+	for _, c := range stale {
+		_ = c.Close()
+	}
+	return found, found != nil
+}
+
+func (u *dnsUpstream) armIdleTimerLocked(now time.Time) {
+	if u.closed || len(u.pool) == 0 {
+		if u.idleTimer != nil {
+			u.idleTimer.Stop()
+			u.idleTimer = nil
+		}
+		u.idleTimerGen++
+		return
+	}
+	ttl := u.idleTTL()
+	oldest := u.pool[0].lastUsed
+	for _, pc := range u.pool[1:] {
+		if pc.lastUsed.Before(oldest) {
+			oldest = pc.lastUsed
+		}
+	}
+	delay := oldest.Add(ttl).Sub(now)
+	if delay <= 0 {
+		delay = time.Millisecond
+	}
+	if u.idleTimer != nil {
+		u.idleTimer.Stop()
+	}
+	u.idleTimerGen++
+	gen := u.idleTimerGen
+	u.idleTimer = time.AfterFunc(delay, func() {
+		u.evictExpiredPooledConns(gen)
+	})
+}
+
+func (u *dnsUpstream) evictExpiredPooledConns(gen uint64) {
+	now := time.Now()
+	ttl := u.idleTTL()
+	var expired []*dns.Conn
+
+	u.poolMu.Lock()
+	if u.closed || u.idleTimerGen != gen {
+		u.poolMu.Unlock()
+		return
+	}
+	u.idleTimer = nil
+
+	kept := u.pool[:0]
+	for _, pc := range u.pool {
+		if now.Sub(pc.lastUsed) >= ttl {
+			expired = append(expired, pc.conn)
+		} else {
+			kept = append(kept, pc)
+		}
+	}
+	for i := len(kept); i < len(u.pool); i++ {
+		u.pool[i] = pooledDNSConn{}
+	}
+	u.pool = kept
+	if len(u.pool) > 0 {
+		u.armIdleTimerLocked(now)
+	}
+	u.poolMu.Unlock()
+
+	for _, c := range expired {
+		if c != nil {
+			_ = c.Close()
+		}
+	}
+}
+
+func (u *dnsUpstream) putPooledConn(addr string, conn *dns.Conn) {
+	if conn == nil {
+		return
+	}
+	now := time.Now()
+	u.poolMu.Lock()
+	if !u.closed && len(u.pool) < maxDNSConnPoolSize {
+		u.pool = append(u.pool, pooledDNSConn{
+			conn:     conn,
+			addr:     addr,
+			lastUsed: now,
+		})
+		if u.idleTimer == nil {
+			u.armIdleTimerLocked(now)
+		}
+		u.poolMu.Unlock()
+		return
+	}
+	u.poolMu.Unlock()
+	_ = conn.Close()
+}
+
+func (u *dnsUpstream) CloseIdleConnections() {
+	u.poolMu.Lock()
+	if u.idleTimer != nil {
+		u.idleTimer.Stop()
+		u.idleTimer = nil
+	}
+	u.idleTimerGen++
+	conns := u.pool
+	u.pool = nil
+	u.poolMu.Unlock()
+
+	for _, pc := range conns {
+		if pc.conn != nil {
+			_ = pc.conn.Close()
+		}
+	}
+}
+
+func (u *dnsUpstream) Close() error {
+	u.poolMu.Lock()
+	u.closed = true
+	if u.idleTimer != nil {
+		u.idleTimer.Stop()
+		u.idleTimer = nil
+	}
+	u.idleTimerGen++
+	conns := u.pool
+	u.pool = nil
+	u.poolMu.Unlock()
+
+	for _, pc := range conns {
+		if pc.conn != nil {
+			_ = pc.conn.Close()
+		}
+	}
+	return nil
+}
+
+func (u *dnsUpstream) Exchange(m *dns.Msg) (*dns.Msg, error) {
+	timeout := u.timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return u.ExchangeContext(ctx, m)
+}
+
+func (u *dnsUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	addr := u.addr
+	serverName := u.tlsName
+	if u.resolve != nil {
+		host, port, err := net.SplitHostPort(addr)
+		if err == nil && net.ParseIP(host) == nil {
+			ip, rerr := u.resolve(host)
+			if rerr != nil {
+				return nil, rerr
+			}
+			addr = net.JoinHostPort(ip, port)
+			if serverName == "" {
+				serverName = host
+			}
+		}
+	}
+
+	client := &dns.Client{
+		Net:     u.network,
+		Timeout: u.timeout,
+	}
+	if u.dialer != nil {
+		client.Dialer = u.dialer
+	} else {
+		dialTimeout := u.timeout
+		if dialTimeout <= 0 {
+			dialTimeout = 5 * time.Second
+		}
+		client.Dialer = keepalive.NewNoKeepAliveDialer(dialTimeout)
+	}
+	if u.network == "tcp-tls" {
+		client.TLSConfig = u.ensureTLSConfig(serverName)
+	}
+
+	exchangeConn := func(c *dns.Conn) (*dns.Msg, bool, error) {
+		stop := context.AfterFunc(ctx, func() {
+			_ = c.SetDeadline(time.Now())
+		})
+		reply, _, err := client.ExchangeWithConnContext(ctx, m, c)
+		stopped := stop()
+		if err != nil && ctx.Err() != nil {
+			return nil, stopped, ctx.Err()
+		}
+		return reply, stopped, err
+	}
+
+	if u.network != "tcp" && u.network != "tcp-tls" {
+		conn, err := client.DialContext(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		reply, _, err := exchangeConn(conn)
+		return reply, err
+	}
+
+	conn, reused := u.getPooledConn(addr)
+	if conn == nil {
+		var err error
+		conn, err = client.DialContext(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	reply, stopped, err := exchangeConn(conn)
+	if err == nil {
+		if stopped {
+			u.putPooledConn(addr, conn)
+		} else {
+			_ = conn.Close()
+		}
+		return reply, nil
+	}
+
+	// Never return an errored connection to the pool (wire framing may be desynchronized).
+	_ = conn.Close()
+
+	// Retry once only when a reused pooled connection failed and caller context is still valid.
+	if reused && ctx.Err() == nil {
+		freshConn, dialErr := client.DialContext(ctx, addr)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		reply, stopped, err = exchangeConn(freshConn)
+		if err == nil {
+			if stopped {
+				u.putPooledConn(addr, freshConn)
+			} else {
+				_ = freshConn.Close()
+			}
+			return reply, nil
+		}
+		_ = freshConn.Close()
+		return nil, err
+	}
+
+	return nil, err
+}
+
+const (
+	dohMaxIdleConns        = 32
+	dohMaxIdleConnsPerHost = 16
+	dohIdleConnTimeout     = 90 * time.Second
+	dohDefaultTLSTimeout   = 5 * time.Second
+	dohMaxErrorBodyDrain   = 4096
+)
+
+func newDoHTransport(dialContext func(ctx context.Context, network, address string) (net.Conn, error), timeout time.Duration) *http.Transport {
+	tlsTimeout := timeout
+	if tlsTimeout <= 0 {
+		tlsTimeout = dohDefaultTLSTimeout
+	}
+	return &http.Transport{
+		DialContext:         dialContext,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        dohMaxIdleConns,
+		MaxIdleConnsPerHost: dohMaxIdleConnsPerHost,
+		IdleConnTimeout:     dohIdleConnTimeout,
+		TLSHandshakeTimeout: tlsTimeout,
+	}
+}
+
+type dohUpstream struct {
+	addr          string
+	client        *http.Client
+	dialer        *net.Dialer // Optional custom dialer
+	transportOnce sync.Once
+}
+
+func (u *dohUpstream) Address() string { return u.addr }
+
+func (u *dohUpstream) CloseIdleConnections() {
+	if u.client != nil {
+		u.client.CloseIdleConnections()
+	}
+}
+
+func (u *dohUpstream) Close() error {
+	u.CloseIdleConnections()
+	return nil
+}
+
+func (u *dohUpstream) Exchange(m *dns.Msg) (*dns.Msg, error) {
+	ctx := context.Background()
+	if u.client != nil && u.client.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, u.client.Timeout)
+		defer cancel()
+	}
+	return u.ExchangeContext(ctx, m)
+}
+
+func (u *dohUpstream) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg, error) {
+	if u.dialer != nil {
+		u.transportOnce.Do(func() {
+			if u.client != nil && u.client.Transport == nil {
+				u.client.Transport = newDoHTransport(u.dialer.DialContext, u.client.Timeout)
+			}
+		})
+	}
+	data, err := m.Pack()
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.addr, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/dns-message")
+	req.Header.Set("Accept", "application/dns-message")
+
+	resp, err := u.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, dohMaxErrorBodyDrain))
+		return nil, fmt.Errorf("doh status code: %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	reply := new(dns.Msg)
+	err = reply.Unpack(body)
+	return reply, err
+}
